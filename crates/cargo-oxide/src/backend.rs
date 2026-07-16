@@ -121,7 +121,7 @@ pub fn find_or_build_backend(workspace_root: &Path, configured_backend: Option<&
     // 4. Cached .so. Only honored when it isn't older than the running
     //    cargo-oxide binary; see the module-level comment about issue #49.
     if let Some(cache_dir) = cache_directory() {
-        let cached_so = cache_dir.join("librustc_codegen_cuda.so");
+        let cached_so = cache_dir.join(backend_dylib_filename());
         if cached_so.exists() {
             let source_dir = cache_dir.join("src/crates/rustc-codegen-cuda");
             match cached_backend_status(&cached_so, Some(&source_dir)) {
@@ -185,8 +185,8 @@ pub fn backend_so_candidate(workspace_root: &Path, configured_backend: Option<&P
     }
 
     cache_directory()
-        .map(|dir| dir.join("librustc_codegen_cuda.so"))
-        .unwrap_or_else(|| PathBuf::from("librustc_codegen_cuda.so"))
+        .map(|dir| dir.join(backend_dylib_filename()))
+        .unwrap_or_else(|| PathBuf::from(backend_dylib_filename()))
 }
 
 /// Why the cached backend is out of date, or that it is current. The two
@@ -376,7 +376,7 @@ pub fn clear_cached_backend() -> Option<PathBuf> {
 }
 
 fn clear_cache_contents(cache_dir: &Path) {
-    let _ = std::fs::remove_file(cache_dir.join("librustc_codegen_cuda.so"));
+    let _ = std::fs::remove_file(cache_dir.join(backend_dylib_filename()));
     let _ = std::fs::remove_dir_all(cache_dir.join("src"));
 }
 
@@ -428,12 +428,23 @@ pub fn build_backend_from_source(codegen_crate: &Path) -> PathBuf {
     so_path
 }
 
+/// Cargo profile for backend builds. MSVC's link.exe caps an image at 65535
+/// objects from libraries (LNK1189); the debug-profile dylib link exceeds it,
+/// while the optimized build stays far below, so Windows always builds the
+/// backend in release.
+fn backend_profile() -> &'static str {
+    if cfg!(windows) { "release" } else { "debug" }
+}
+
 fn backend_build_command(codegen_crate: &Path, rustc_lib_path: Option<&str>) -> Command {
     let codegen_crate = absolute_path(codegen_crate);
     let target_dir = codegen_crate.join("target");
     let mut cmd = Command::new("cargo");
+    cmd.arg("build");
+    if backend_profile() == "release" {
+        cmd.arg("--release");
+    }
     cmd.args([
-        "build",
         "--lib",
         "--target",
         "host-tuple",
@@ -478,9 +489,10 @@ fn backend_dylib_filename() -> String {
 
 fn backend_so_path_candidate(codegen_crate: &Path) -> PathBuf {
     let target_dir = codegen_crate.join("target");
+    let profile = backend_profile();
     let profile_dir = active_host_triple()
-        .map(|host| target_dir.join(host).join("debug"))
-        .unwrap_or_else(|| target_dir.join("debug"));
+        .map(|host| target_dir.join(host).join(profile))
+        .unwrap_or_else(|| target_dir.join(profile));
     profile_dir.join(backend_dylib_filename())
 }
 
@@ -588,7 +600,7 @@ pub enum CacheReport {
 /// Exposed so `doctor` can report the backend external projects resolve to,
 /// which is not the one the in-repo context uses.
 pub fn cached_backend_path() -> Option<PathBuf> {
-    cache_directory().map(|dir| dir.join("librustc_codegen_cuda.so"))
+    cache_directory().map(|dir| dir.join(backend_dylib_filename()))
 }
 
 /// Compares a cached backend against one built locally.
@@ -643,7 +655,7 @@ fn auto_fetch_and_build() -> PathBuf {
     });
 
     let src_dir = cache_dir.join("src");
-    let so_path = cache_dir.join("librustc_codegen_cuda.so");
+    let so_path = cache_dir.join(backend_dylib_filename());
 
     std::fs::create_dir_all(&cache_dir).expect("Failed to create cache directory");
 
@@ -690,7 +702,7 @@ fn auto_fetch_and_build() -> PathBuf {
 /// `CARGO_HOME`.
 fn install_backend_into(cache_dir: &Path, built_so: &Path) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(cache_dir)?;
-    let so_path = cache_dir.join("librustc_codegen_cuda.so");
+    let so_path = cache_dir.join(backend_dylib_filename());
     std::fs::copy(built_so, &so_path)?;
     write_toolchain_fingerprint(cache_dir);
     Ok(so_path)
@@ -763,6 +775,11 @@ mod tests {
     fn backend_build_command_isolates_target_dir_and_forces_the_host() {
         let command = backend_build_command(Path::new("/tmp/codegen"), Some("/tmp/rustc/lib"));
 
+        // `/tmp/codegen` is not absolute on Windows (no drive), so mirror the
+        // implementation's normalization to stay platform-agnostic.
+        let codegen = absolute_path(Path::new("/tmp/codegen"));
+        let target_dir = codegen.join("target");
+
         let cargo_target_dir = command
             .get_envs()
             .find_map(|(key, value)| (key == OsStr::new("CARGO_TARGET_DIR")).then_some(value));
@@ -774,19 +791,17 @@ mod tests {
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect::<Vec<_>>();
 
-        assert_eq!(
-            cargo_target_dir.flatten(),
-            Some(OsStr::new("/tmp/codegen/target"))
-        );
+        assert_eq!(cargo_target_dir.flatten(), Some(target_dir.as_os_str()));
         assert_eq!(cargo_build_target, Some(None));
-        assert_eq!(command.get_current_dir(), Some(Path::new("/tmp/codegen")));
+        assert_eq!(command.get_current_dir(), Some(codegen.as_path()));
         assert!(
             args.windows(2)
                 .any(|args| args == ["--target", "host-tuple"])
         );
+        let target_dir_arg = target_dir.to_string_lossy().into_owned();
         assert!(
             args.windows(2)
-                .any(|args| args == ["--target-dir", "/tmp/codegen/target"])
+                .any(|args| args[0] == "--target-dir" && args[1] == target_dir_arg)
         );
         assert!(
             args.iter()
@@ -844,7 +859,7 @@ mod tests {
     #[test]
     fn stale_when_cache_predates_running_binary() {
         let dir = tempdir();
-        let so = dir.join("librustc_codegen_cuda.so");
+        let so = dir.join(backend_dylib_filename());
         write_with_mtime(
             &so,
             b"stale",
@@ -864,7 +879,7 @@ mod tests {
     #[test]
     fn fresh_when_cache_postdates_running_binary() {
         let dir = tempdir();
-        let so = dir.join("librustc_codegen_cuda.so");
+        let so = dir.join(backend_dylib_filename());
         write_with_mtime(
             &so,
             b"fresh",
@@ -891,7 +906,7 @@ mod tests {
     #[test]
     fn clear_cache_contents_removes_so_and_src_tree() {
         let dir = tempdir();
-        let so = dir.join("librustc_codegen_cuda.so");
+        let so = dir.join(backend_dylib_filename());
         let src = dir.join("src/crates/rustc-codegen-cuda");
         std::fs::create_dir_all(&src).unwrap();
         std::fs::write(&so, b"old").unwrap();
@@ -912,7 +927,7 @@ mod tests {
     fn stale_when_source_postdates_cache() {
         let year = Duration::from_secs(365 * 24 * 60 * 60);
         let dir = tempdir();
-        let so = dir.join("librustc_codegen_cuda.so");
+        let so = dir.join(backend_dylib_filename());
         // Cache newer than the running binary so binary-staleness does NOT fire.
         let cache_mtime = SystemTime::now() + year;
         write_with_mtime(&so, b"built", cache_mtime);
@@ -940,7 +955,7 @@ mod tests {
     #[test]
     fn fresh_when_source_predates_cache() {
         let dir = tempdir();
-        let so = dir.join("librustc_codegen_cuda.so");
+        let so = dir.join(backend_dylib_filename());
         // Cache far in the future so the running test binary can't make it stale.
         let cache_mtime = SystemTime::now() + Duration::from_secs(365 * 24 * 60 * 60);
         write_with_mtime(&so, b"built", cache_mtime);
@@ -970,7 +985,7 @@ mod tests {
     #[test]
     fn fresh_when_source_dir_absent() {
         let dir = tempdir();
-        let so = dir.join("librustc_codegen_cuda.so");
+        let so = dir.join(backend_dylib_filename());
         write_with_mtime(
             &so,
             b"fresh",
@@ -990,7 +1005,7 @@ mod tests {
     #[test]
     fn binary_staleness_takes_precedence_over_source() {
         let dir = tempdir();
-        let so = dir.join("librustc_codegen_cuda.so");
+        let so = dir.join(backend_dylib_filename());
         // Backdate the `.so` so the freshly built test binary is newer than it.
         let base = SystemTime::now() - Duration::from_secs(365 * 24 * 60 * 60);
         write_with_mtime(&so, b"built", base);
@@ -1089,7 +1104,7 @@ mod tests {
 
         assert_eq!(
             installed,
-            cache.join("librustc_codegen_cuda.so"),
+            cache.join(backend_dylib_filename()),
             "the backend must land under the cache directory"
         );
         assert_eq!(
@@ -1116,7 +1131,7 @@ mod tests {
         let dir = tempdir();
         let cache = dir.join("cache");
         std::fs::create_dir_all(&cache).unwrap();
-        std::fs::write(cache.join("librustc_codegen_cuda.so"), b"stale").unwrap();
+        std::fs::write(cache.join(backend_dylib_filename()), b"stale").unwrap();
 
         let source = dir.join("built.so");
         std::fs::write(&source, b"fresh").unwrap();
@@ -1140,7 +1155,7 @@ mod tests {
     fn stale_when_toolchain_fingerprint_differs() {
         let year = Duration::from_secs(365 * 24 * 60 * 60);
         let dir = tempdir();
-        let so = dir.join("librustc_codegen_cuda.so");
+        let so = dir.join(backend_dylib_filename());
         // Future-date the `.so` so the binary/source mtime checks cannot fire.
         write_with_mtime(&so, b"built", SystemTime::now() + year);
         std::fs::write(
@@ -1165,7 +1180,7 @@ mod tests {
         };
         let year = Duration::from_secs(365 * 24 * 60 * 60);
         let dir = tempdir();
-        let so = dir.join("librustc_codegen_cuda.so");
+        let so = dir.join(backend_dylib_filename());
         write_with_mtime(&so, b"built", SystemTime::now() + year);
         std::fs::write(dir.join(TOOLCHAIN_FINGERPRINT_FILE), fp).unwrap();
 
@@ -1183,7 +1198,7 @@ mod tests {
     fn missing_toolchain_fingerprint_defers_to_mtime() {
         let year = Duration::from_secs(365 * 24 * 60 * 60);
         let dir = tempdir();
-        let so = dir.join("librustc_codegen_cuda.so");
+        let so = dir.join(backend_dylib_filename());
         write_with_mtime(&so, b"built", SystemTime::now() + year);
         // No fingerprint file written.
         assert_eq!(
@@ -1200,7 +1215,7 @@ mod tests {
     fn toolchain_staleness_takes_precedence_over_binary() {
         let year = Duration::from_secs(365 * 24 * 60 * 60);
         let dir = tempdir();
-        let so = dir.join("librustc_codegen_cuda.so");
+        let so = dir.join(backend_dylib_filename());
         // Backdate the `.so` so binary-staleness would otherwise fire.
         write_with_mtime(&so, b"built", SystemTime::now() - year);
         std::fs::write(
