@@ -463,7 +463,7 @@ impl CudaContext {
         if prev == 0 && self.event_tracking.load(Ordering::Relaxed) {
             self.synchronize()?;
         }
-        let flags = cuda_bindings::CUstream_flags_enum_CU_STREAM_NON_BLOCKING;
+        let flags = cuda_bindings::CUstream_flags_enum_CU_STREAM_NON_BLOCKING as u32;
         let mut cu_stream = MaybeUninit::uninit();
         let cu_stream = unsafe {
             match priority {
@@ -720,8 +720,8 @@ impl CudaContext {
             )
             .result()?;
             let current = current.assume_init();
-            let new_flags =
-                (current & !cuda_bindings::CUctx_flags_enum_CU_CTX_SCHED_MASK) | policy.to_raw();
+            let scheduling_mask = cuda_bindings::CUctx_flags_enum_CU_CTX_SCHED_MASK as u32;
+            let new_flags = (current & !scheduling_mask) | policy.to_raw() as u32;
             cuda_bindings::cuDevicePrimaryCtxSetFlags_v2(self.cu_device, new_flags).result()
         }
     }
@@ -742,7 +742,9 @@ impl CudaContext {
                 active.as_mut_ptr(),
             )
             .result()?;
-            Ok(SyncPolicy::from_raw(flags.assume_init()))
+            Ok(SyncPolicy::from_raw(
+                flags.assume_init() as cuda_bindings::CUctx_flags_enum
+            ))
         }
     }
 
@@ -755,7 +757,7 @@ impl CudaContext {
         if error_state == 0 {
             Ok(())
         } else {
-            Err(DriverError(error_state))
+            Err(DriverError(error_state as cuda_bindings::CUresult))
         }
     }
 
@@ -767,7 +769,7 @@ impl CudaContext {
     /// calls will surface it. A later store overwrites an earlier one.
     pub fn record_err<T>(&self, result: Result<T, DriverError>) {
         if let Err(err) = result {
-            self.error_state.store(err.0, Ordering::Relaxed)
+            self.error_state.store(err.0 as u32, Ordering::Relaxed)
         }
     }
 }

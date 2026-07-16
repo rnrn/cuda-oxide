@@ -3,6 +3,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// bindgen emits the driver API's C enums as `i32` on windows-msvc but `u32`
+// on unix targets, so the enum-constant widenings (`as u32`) in this crate are
+// real conversions on Windows and same-type no-ops on unix; the lint only
+// fires on the unix side.
+#![allow(clippy::unnecessary_cast)]
+
 //! Safe RAII wrappers around the CUDA driver API.
 //!
 //! This crate provides Rust-idiomatic, RAII-managed wrappers over the low-level CUDA
@@ -257,8 +263,9 @@ pub unsafe fn launch_kernel_ex(
     unsafe {
         let base = &mut cluster_attr as *mut _ as *mut u8;
         // id at offset 0
-        (base as *mut u32)
-            .write(cuda_bindings::CUlaunchAttributeID_enum_CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION);
+        (base as *mut u32).write(
+            cuda_bindings::CUlaunchAttributeID_enum_CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION as u32,
+        );
         // clusterDim.x/y/z at offsets 8, 12, 16
         let dim_ptr = base.add(8) as *mut u32;
         dim_ptr.write(cluster_dim.0);
@@ -382,7 +389,7 @@ pub unsafe fn launch_kernel_cooperative(
     unsafe {
         let base = &mut coop_attr as *mut _ as *mut u8;
         (base as *mut u32)
-            .write(cuda_bindings::CUlaunchAttributeID_enum_CU_LAUNCH_ATTRIBUTE_COOPERATIVE);
+            .write(cuda_bindings::CUlaunchAttributeID_enum_CU_LAUNCH_ATTRIBUTE_COOPERATIVE as u32);
         let val_ptr = base.add(8) as *mut i32;
         val_ptr.write(1);
     }
@@ -490,8 +497,9 @@ pub unsafe fn launch_kernel_ex_cooperative(
     let mut attrs: [cuda_bindings::CUlaunchAttribute_st; 2] = unsafe { std::mem::zeroed() };
     unsafe {
         let base = &mut attrs[0] as *mut _ as *mut u8;
-        (base as *mut u32)
-            .write(cuda_bindings::CUlaunchAttributeID_enum_CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION);
+        (base as *mut u32).write(
+            cuda_bindings::CUlaunchAttributeID_enum_CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION as u32,
+        );
         let dim_ptr = base.add(8) as *mut u32;
         dim_ptr.write(cluster_dim.0);
         dim_ptr.add(1).write(cluster_dim.1);
@@ -499,7 +507,7 @@ pub unsafe fn launch_kernel_ex_cooperative(
 
         let base = &mut attrs[1] as *mut _ as *mut u8;
         (base as *mut u32)
-            .write(cuda_bindings::CUlaunchAttributeID_enum_CU_LAUNCH_ATTRIBUTE_COOPERATIVE);
+            .write(cuda_bindings::CUlaunchAttributeID_enum_CU_LAUNCH_ATTRIBUTE_COOPERATIVE as u32);
         let val_ptr = base.add(8) as *mut i32;
         val_ptr.write(1);
     }
