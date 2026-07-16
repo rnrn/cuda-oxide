@@ -121,7 +121,7 @@ pub fn find_or_build_backend(workspace_root: &Path, configured_backend: Option<&
     // 4. Cached .so. Only honored when it isn't older than the running
     //    cargo-oxide binary; see the module-level comment about issue #49.
     if let Some(cache_dir) = cache_directory() {
-        let cached_so = cache_dir.join("librustc_codegen_cuda.so");
+        let cached_so = cache_dir.join(backend_dylib_filename());
         if cached_so.exists() {
             let source_dir = cache_dir.join("src/crates/rustc-codegen-cuda");
             match cached_backend_status(&cached_so, Some(&source_dir)) {
@@ -185,8 +185,8 @@ pub fn backend_so_candidate(workspace_root: &Path, configured_backend: Option<&P
     }
 
     cache_directory()
-        .map(|dir| dir.join("librustc_codegen_cuda.so"))
-        .unwrap_or_else(|| PathBuf::from("librustc_codegen_cuda.so"))
+        .map(|dir| dir.join(backend_dylib_filename()))
+        .unwrap_or_else(|| PathBuf::from(backend_dylib_filename()))
 }
 
 /// Why the cached backend is out of date, or that it is current. The two
@@ -358,7 +358,7 @@ fn invalidate_cache(cache_dir: &Path) {
         "Detected upgraded cargo-oxide; refreshing cached backend at {} (issue #49).",
         cache_dir.display()
     );
-    let _ = std::fs::remove_file(cache_dir.join("librustc_codegen_cuda.so"));
+    let _ = std::fs::remove_file(cache_dir.join(backend_dylib_filename()));
     let _ = std::fs::remove_dir_all(cache_dir.join("src"));
 }
 
@@ -402,12 +402,23 @@ pub fn build_backend_from_source(codegen_crate: &Path) -> PathBuf {
     so_path
 }
 
+/// Cargo profile for backend builds. MSVC's link.exe caps an image at 65535
+/// objects from libraries (LNK1189); the debug-profile dylib link exceeds it,
+/// while the optimized build stays far below, so Windows always builds the
+/// backend in release.
+fn backend_profile() -> &'static str {
+    if cfg!(windows) { "release" } else { "debug" }
+}
+
 fn backend_build_command(codegen_crate: &Path, rustc_lib_path: Option<&str>) -> Command {
     let codegen_crate = absolute_path(codegen_crate);
     let target_dir = codegen_crate.join("target");
     let mut cmd = Command::new("cargo");
+    cmd.arg("build");
+    if backend_profile() == "release" {
+        cmd.arg("--release");
+    }
     cmd.args([
-        "build",
         "--lib",
         "--target",
         "host-tuple",
@@ -452,9 +463,10 @@ fn backend_dylib_filename() -> String {
 
 fn backend_so_path_candidate(codegen_crate: &Path) -> PathBuf {
     let target_dir = codegen_crate.join("target");
+    let profile = backend_profile();
     let profile_dir = active_host_triple()
-        .map(|host| target_dir.join(host).join("debug"))
-        .unwrap_or_else(|| target_dir.join("debug"));
+        .map(|host| target_dir.join(host).join(profile))
+        .unwrap_or_else(|| target_dir.join(profile));
     profile_dir.join(backend_dylib_filename())
 }
 
@@ -571,7 +583,7 @@ fn auto_fetch_and_build() -> PathBuf {
     });
 
     let src_dir = cache_dir.join("src");
-    let so_path = cache_dir.join("librustc_codegen_cuda.so");
+    let so_path = cache_dir.join(backend_dylib_filename());
 
     std::fs::create_dir_all(&cache_dir).expect("Failed to create cache directory");
 
@@ -658,6 +670,11 @@ mod tests {
     fn backend_build_command_isolates_target_dir_and_forces_the_host() {
         let command = backend_build_command(Path::new("/tmp/codegen"), Some("/tmp/rustc/lib"));
 
+        // `/tmp/codegen` is not absolute on Windows (no drive), so mirror the
+        // implementation's normalization to stay platform-agnostic.
+        let codegen = absolute_path(Path::new("/tmp/codegen"));
+        let target_dir = codegen.join("target");
+
         let cargo_target_dir = command
             .get_envs()
             .find_map(|(key, value)| (key == OsStr::new("CARGO_TARGET_DIR")).then_some(value));
@@ -669,19 +686,17 @@ mod tests {
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect::<Vec<_>>();
 
-        assert_eq!(
-            cargo_target_dir.flatten(),
-            Some(OsStr::new("/tmp/codegen/target"))
-        );
+        assert_eq!(cargo_target_dir.flatten(), Some(target_dir.as_os_str()));
         assert_eq!(cargo_build_target, Some(None));
-        assert_eq!(command.get_current_dir(), Some(Path::new("/tmp/codegen")));
+        assert_eq!(command.get_current_dir(), Some(codegen.as_path()));
         assert!(
             args.windows(2)
                 .any(|args| args == ["--target", "host-tuple"])
         );
+        let target_dir_arg = target_dir.to_string_lossy().into_owned();
         assert!(
             args.windows(2)
-                .any(|args| args == ["--target-dir", "/tmp/codegen/target"])
+                .any(|args| args[0] == "--target-dir" && args[1] == target_dir_arg)
         );
         assert!(
             args.iter()
