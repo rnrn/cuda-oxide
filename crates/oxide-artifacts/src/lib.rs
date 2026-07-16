@@ -727,9 +727,14 @@ fn build_host_object_with_section(
     );
     let section = object.section_mut(section_id);
     section.set_data(section_data.to_vec(), 8);
-    section.flags = SectionFlags::Elf {
-        sh_flags: elf::SHF_ALLOC | elf::SHF_GNU_RETAIN,
-    };
+    // SHF_GNU_RETAIN protects the section from `ld --gc-sections`; COFF has
+    // no equivalent, but MSVC's /OPT:REF only drops COMDAT sections, so the
+    // default characteristics for a data section are already sufficient.
+    if target.format == object::BinaryFormat::Elf {
+        section.flags = SectionFlags::Elf {
+            sh_flags: elf::SHF_ALLOC | elf::SHF_GNU_RETAIN,
+        };
+    }
 
     for (anchor_symbol, weak) in anchor_symbols {
         // Global binding so the symbol can satisfy undefined references
@@ -778,6 +783,8 @@ impl HostObjectTarget {
 
         let format = if target.contains("linux") {
             object::BinaryFormat::Elf
+        } else if target.contains("windows") {
+            object::BinaryFormat::Coff
         } else {
             return Err(ArtifactError::UnsupportedHostTarget(target));
         };
