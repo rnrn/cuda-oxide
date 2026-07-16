@@ -6,8 +6,9 @@
 use std::{env, error::Error, path::Path, path::PathBuf, process::exit};
 
 /// Environment variables consulted (in order) to locate the CUDA toolkit root.
-/// `CUDA_HOME` is the conventional name used by nvcc wrappers and CI images.
-const TOOLKIT_ENV_VARS: [&str; 2] = ["CUDA_TOOLKIT_PATH", "CUDA_HOME"];
+/// `CUDA_HOME` is the conventional name used by nvcc wrappers and CI images;
+/// `CUDA_PATH` is what the NVIDIA installer sets on Windows.
+const TOOLKIT_ENV_VARS: [&str; 3] = ["CUDA_TOOLKIT_PATH", "CUDA_HOME", "CUDA_PATH"];
 
 /// Toolkit root fallback when none of [`TOOLKIT_ENV_VARS`] is set.
 const DEFAULT_TOOLKIT_DIR: &str = "/usr/local/cuda";
@@ -178,6 +179,13 @@ fn collect_lib_paths(toolkit: &str) -> Vec<PathBuf> {
     if lib64.is_dir() {
         paths.push(lib64.clone());
         paths.push(lib64.join("stubs"));
+    }
+
+    // Windows toolkit layout: import libraries live in `lib/x64` (cuda.lib
+    // is the import library for the driver's nvcuda.dll).
+    let lib_x64 = base.join("lib").join("x64");
+    if lib_x64.is_dir() {
+        paths.push(lib_x64);
     }
 
     for target_dir in build_target_dirs() {
