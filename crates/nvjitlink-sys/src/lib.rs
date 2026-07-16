@@ -729,19 +729,39 @@ fn open_library(tried: &mut Vec<String>, retain_exact_file: bool) -> Option<Open
         }
     }
 
+    // Windows toolkits ship the DLL under `bin` (13.x adds an `x64`
+    // subdirectory) with the major version in the name; everything else uses
+    // the unix `lib64` layout.
+    let toolkit_relative: &[&str] = if cfg!(windows) {
+        &[
+            "bin/x64/nvJitLink_130_0.dll",
+            "bin/nvJitLink_130_0.dll",
+            "bin/x64/nvJitLink_120_0.dll",
+            "bin/nvJitLink_120_0.dll",
+        ]
+    } else {
+        &["lib64/libnvJitLink.so"]
+    };
     for root in cuda_roots() {
-        let path = root.join("lib64/libnvJitLink.so");
-        tried.push(path.display().to_string());
-        if let Some(opened) = open_library_path(&path, retain_exact_file) {
-            return Some(opened);
+        for relative in toolkit_relative {
+            let path = root.join(relative);
+            tried.push(path.display().to_string());
+            if let Some(opened) = open_library_path(&path, retain_exact_file) {
+                return Some(opened);
+            }
         }
     }
 
-    for soname in [
-        "libnvJitLink.so.13",
-        "libnvJitLink.so.12",
-        "libnvJitLink.so",
-    ] {
+    let sonames: &[&str] = if cfg!(windows) {
+        &["nvJitLink_130_0.dll", "nvJitLink_120_0.dll"]
+    } else {
+        &[
+            "libnvJitLink.so.13",
+            "libnvJitLink.so.12",
+            "libnvJitLink.so",
+        ]
+    };
+    for soname in sonames {
         tried.push(soname.to_string());
         if let Ok(lib) = unsafe { Library::new(soname) } {
             return Some(OpenedLibrary {
