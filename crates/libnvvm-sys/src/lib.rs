@@ -683,15 +683,29 @@ fn open_library(tried: &mut Vec<String>, retain_exact_file: bool) -> Option<Open
         }
     }
 
+    // Windows toolkits ship the DLL under `nvvm\bin` (13.x adds an `x64`
+    // subdirectory); everything else uses the unix `nvvm/lib64` layout.
+    let toolkit_relative: &[&str] = if cfg!(windows) {
+        &["nvvm/bin/x64/nvvm64_40_0.dll", "nvvm/bin/nvvm64_40_0.dll"]
+    } else {
+        &["nvvm/lib64/libnvvm.so"]
+    };
     for root in cuda_roots() {
-        let path = root.join("nvvm/lib64/libnvvm.so");
-        tried.push(path.display().to_string());
-        if let Some(opened) = open_library_path(&path, retain_exact_file) {
-            return Some(opened);
+        for relative in toolkit_relative {
+            let path = root.join(relative);
+            tried.push(path.display().to_string());
+            if let Some(opened) = open_library_path(&path, retain_exact_file) {
+                return Some(opened);
+            }
         }
     }
 
-    for soname in ["libnvvm.so.4", "libnvvm.so.3", "libnvvm.so"] {
+    let sonames: &[&str] = if cfg!(windows) {
+        &["nvvm64_40_0.dll"]
+    } else {
+        &["libnvvm.so.4", "libnvvm.so.3", "libnvvm.so"]
+    };
+    for soname in sonames {
         tried.push(soname.to_string());
         if let Ok(lib) = unsafe { Library::new(soname) } {
             return Some(OpenedLibrary {
@@ -985,12 +999,19 @@ entry:
         )
         .unwrap_err();
 
-        assert_eq!(
-            err.tried,
-            "/cuda/home/nvvm/libdevice/libdevice.10.bc\n  \
-             /usr/local/cuda/nvvm/libdevice/libdevice.10.bc\n  \
-             /opt/cuda/nvvm/libdevice/libdevice.10.bc"
-        );
+        // Build the expected list with PathBuf::join so the separators match
+        // the platform the test runs on (`/` on unix, `\` on Windows).
+        let expected = ["/cuda/home", "/usr/local/cuda", "/opt/cuda"]
+            .iter()
+            .map(|root| {
+                PathBuf::from(root)
+                    .join("nvvm/libdevice/libdevice.10.bc")
+                    .display()
+                    .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n  ");
+        assert_eq!(err.tried, expected);
         let message = err.to_string();
         assert!(message.contains("CUDA_OXIDE_LIBDEVICE"));
         assert!(message.contains("CUDA_TOOLKIT_PATH"));
